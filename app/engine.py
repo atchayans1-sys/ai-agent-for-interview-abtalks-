@@ -18,6 +18,7 @@ import anthropic
 from anthropic import Anthropic
 
 from .curriculum import build_candidate_context, get_struggle_days, get_easy_days
+from .store import get_store
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Configuration
@@ -198,7 +199,13 @@ def parse_llm_response(raw: str) -> LLMTurnResult:
 # Session Management
 # ──────────────────────────────────────────────────────────────────────────────
 
+# In-memory fallback (used when Redis not available)
 _sessions: Dict[str, SessionState] = {}
+
+
+def _get_store():
+    """Get the session store (Redis or in-memory)."""
+    return get_store()
 
 
 def create_session(candidate: Dict[str, Any]) -> SessionState:
@@ -213,21 +220,37 @@ def create_session(candidate: Dict[str, Any]) -> SessionState:
         struggle_days=struggle_days,
         easy_days=easy_days,
     )
-    _sessions[session_id] = state
+    store = _get_store()
+    store.save(session_id, state.to_dict())
     return state
 
 
 def get_session(session_id: str) -> Optional[SessionState]:
     """Retrieve a session by ID."""
+    store = _get_store()
+    data = store.load(session_id)
+    if data:
+        return SessionState.from_dict(data)
+    # Fallback to in-memory (for backward compatibility)
     return _sessions.get(session_id)
 
 
 def delete_session(session_id: str) -> bool:
     """Delete a session (cleanup)."""
+    store = _get_store()
+    store.delete(session_id)
     if session_id in _sessions:
         del _sessions[session_id]
         return True
     return False
+
+
+def _save_session(state: SessionState) -> None:
+    """Persist session state to store."""
+    store = _get_store()
+    store.save(state.session_id, state.to_dict())
+    # Also keep in memory for fast access
+    _sessions[state.session_id] = state
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -290,6 +313,7 @@ def start_interview(candidate: Dict[str, Any]) -> Tuple[str, SessionState]:
         state.days_probed.add(result.day_addressed)
         state.day_depth[result.day_addressed] = state.day_depth.get(result.day_addressed, 0) + 1
 
+    _save_session(state)
     return result.reply, state
 
 
@@ -330,8 +354,10 @@ def continue_interview(session_id: str, user_message: str) -> Tuple[str, Session
         feedback = generate_feedback(state)
         # Final reply gets the "Interview completed." prefix
         final_reply = "Interview completed.\n\n" + result.reply
+        _save_session(state)
         return final_reply, state, True, feedback
 
+    _save_session(state)
     return result.reply, state, False, None
 
 
